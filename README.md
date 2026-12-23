@@ -179,7 +179,7 @@ context-autosplit/
 │   └── test_context_guard.mjs          # 自动化单元测试套件（19 组场景）
 ├── assets/
 │   └── logo.svg                        # 插件图标
-├── LICENSE                             # MIT License
+├── LICENSE                             # MIT + NO CLAUDE License (MITNC-1.0)
 └── README.md
 ```
 
@@ -204,4 +204,4 @@ node scripts/test_context_guard.mjs
 
 ## License
 
-[MIT](./LICENSE) © 2026 ASK-zzk
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) © 2026 ASK-zzk
