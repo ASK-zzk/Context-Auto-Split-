@@ -1095,7 +1095,193 @@ try {
     assert.ok(argonHigh.systemMessage.includes("690k / 1M (66%, model=gemini-4-argon-medium)"));
   });
 
-  console.log(`\nSummary: ${passed}/17 tests passed.`);
+  // 18. Explicit gemini-helium/neon/argon alias pins ignore poisoned observed_windows entries
+  runTest("18. Pinned gemini-helium/neon/argon aliases ignore poisoned observed_windows entries", () => {
+    const aliasPluginData = path.join(tmpRoot, "plugin_data_aliases");
+    fs.mkdirSync(aliasPluginData, { recursive: true });
+    fs.writeFileSync(
+      path.join(aliasPluginData, "observed_windows.json"),
+      JSON.stringify(
+        {
+          "gemini-helium-high": { samples: [50569], ceiling: 50569, updatedAt: Date.now() },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const heliumConv = "18181818-1818-4181-8181-181818181818";
+    const heliumTx = path.join(tmpRoot, "helium_alias.jsonl");
+    writeTranscript(heliumTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Normal usage on Helium" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-helium-high", input_tokens: 59937, cache_read_tokens: 0, output_tokens: 1320 },
+    ]);
+    assert.deepEqual(
+      runGuard({
+        stdinObj: { conversationId: heliumConv, transcriptPath: heliumTx, modelName: "gemini-helium-high", invocationNum: 1 },
+        pluginDataDir: aliasPluginData,
+      }),
+      {}
+    );
+
+    writeTranscript(heliumTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Cross 512k warm on Helium" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-helium-high", input_tokens: 140000, cache_read_tokens: 69000, output_tokens: 1000 },
+    ]);
+    const heliumWarm = getInjected(
+      runGuard({
+        stdinObj: { conversationId: heliumConv, transcriptPath: heliumTx, modelName: "gemini-helium-high", invocationNum: 2 },
+        pluginDataDir: aliasPluginData,
+      })
+    );
+    assert.match(heliumWarm.systemMessage, /LEVEL=WARM/);
+    assert.ok(heliumWarm.systemMessage.includes("210k / 512k (41%, model=gemini-helium-high)"));
+
+    // Verify gemini-neon-high alias (512k) and gemini-argon-high alias (1M)
+    const neonAliasConv = "18181818-1818-4181-8181-181818181819";
+    const neonAliasTx = path.join(tmpRoot, "neon_alias.jsonl");
+    writeTranscript(neonAliasTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Neon alias warm" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-neon-high", input_tokens: 140000, cache_read_tokens: 69000, output_tokens: 1000 },
+    ]);
+    const neonAliasWarm = getInjected(
+      runGuard({
+        stdinObj: { conversationId: neonAliasConv, transcriptPath: neonAliasTx, modelName: "gemini-neon-high", invocationNum: 1 },
+        pluginDataDir: aliasPluginData,
+      })
+    );
+    assert.match(neonAliasWarm.systemMessage, /LEVEL=WARM/);
+    assert.ok(neonAliasWarm.systemMessage.includes("210k / 512k (41%, model=gemini-neon-high)"));
+
+    const argonAliasConv = "18181818-1818-4181-8181-18181818181a";
+    const argonAliasTx = path.join(tmpRoot, "argon_alias.jsonl");
+    writeTranscript(argonAliasTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Argon alias warm" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-argon-high", input_tokens: 280000, cache_read_tokens: 149000, output_tokens: 1000 },
+    ]);
+    const argonAliasWarm = getInjected(
+      runGuard({
+        stdinObj: { conversationId: argonAliasConv, transcriptPath: argonAliasTx, modelName: "gemini-argon-high", invocationNum: 1 },
+        pluginDataDir: aliasPluginData,
+      })
+    );
+    assert.match(argonAliasWarm.systemMessage, /LEVEL=WARM/);
+    assert.ok(argonAliasWarm.systemMessage.includes("430k / 1M (41%, model=gemini-argon-high)"));
+  });
+
+  // 19. autoCalibrateFromCompaction guards against low-watermark drops, legacy poisoned ceilings, >15% exceedance, and cross-model attribution
+  runTest("19. autoCalibrateFromCompaction guards low-watermark drops, prunes poisoned/disproven ceilings, and blocks cross-model attribution", () => {
+    const guardPluginData = path.join(tmpRoot, "plugin_data_cal_guards");
+    fs.mkdirSync(guardPluginData, { recursive: true });
+    const observedPath = path.join(guardPluginData, "observed_windows.json");
+
+    // 19a: low-watermark drop (50.6k -> 15k) on generic 1M model must not be recorded
+    const lowConv = "19191919-1919-4191-8191-19191919191a";
+    const lowTx = path.join(tmpRoot, "low_drop.jsonl");
+    writeTranscript(lowTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Peak at 50.6k" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-4-xenon-high", input_tokens: 50000, cache_read_tokens: 0, output_tokens: 569 },
+    ]);
+    assert.deepEqual(
+      runGuard({
+        stdinObj: { conversationId: lowConv, transcriptPath: lowTx, modelName: "gemini-4-xenon-high", invocationNum: 1 },
+        pluginDataDir: guardPluginData,
+      }),
+      {}
+    );
+    writeTranscript(lowTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Manual compact at 15k" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-4-xenon-high", input_tokens: 15000, cache_read_tokens: 0, output_tokens: 0 },
+    ]);
+    assert.deepEqual(
+      runGuard({
+        stdinObj: { conversationId: lowConv, transcriptPath: lowTx, modelName: "gemini-4-xenon-high", invocationNum: 2 },
+        pluginDataDir: guardPluginData,
+      }),
+      {}
+    );
+    const observedAfterLow = fs.existsSync(observedPath)
+      ? JSON.parse(fs.readFileSync(observedPath, "utf8"))
+      : {};
+    assert.equal(observedAfterLow["gemini-4-xenon-high"], undefined);
+
+    // 19b: legacy poisoned 50569 entry for generic model is ignored and pruned
+    fs.writeFileSync(
+      observedPath,
+      JSON.stringify({ "gemini-4-xenon-high": { samples: [50569], ceiling: 50569, updatedAt: Date.now() } }, null, 2),
+      "utf8"
+    );
+    const pruneConv = "19191919-1919-4191-8191-19191919191b";
+    const pruneTx = path.join(tmpRoot, "prune_poison.jsonl");
+    writeTranscript(pruneTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Run at 61.3k" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-4-xenon-high", input_tokens: 60000, cache_read_tokens: 0, output_tokens: 1257 },
+    ]);
+    assert.deepEqual(
+      runGuard({
+        stdinObj: { conversationId: pruneConv, transcriptPath: pruneTx, modelName: "gemini-4-xenon-high", invocationNum: 1 },
+        pluginDataDir: guardPluginData,
+      }),
+      {}
+    );
+    const observedAfterPrune = JSON.parse(fs.readFileSync(observedPath, "utf8"));
+    assert.equal(observedAfterPrune["gemini-4-xenon-high"], undefined);
+
+    // 19c: live usage exceeding shrunken ceiling by >15% self-heals to base 1M and prunes entry
+    fs.writeFileSync(
+      observedPath,
+      JSON.stringify({ "gemini-4-xenon-high": { samples: [400000], ceiling: 400000, updatedAt: Date.now() } }, null, 2),
+      "utf8"
+    );
+    const healConv = "19191919-1919-4191-8191-19191919191c";
+    const healTx = path.join(tmpRoot, "self_heal.jsonl");
+    writeTranscript(healTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Exceed 400k by >15%" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-4-xenon-high", input_tokens: 300000, cache_read_tokens: 169000, output_tokens: 1000 },
+    ]);
+    const healedWarm = getInjected(
+      runGuard({
+        stdinObj: { conversationId: healConv, transcriptPath: healTx, modelName: "gemini-4-xenon-high", invocationNum: 1 },
+        pluginDataDir: guardPluginData,
+      })
+    );
+    assert.match(healedWarm.systemMessage, /LEVEL=WARM/);
+    assert.ok(healedWarm.systemMessage.includes("470k / 1M (47%, model=gemini-4-xenon-high)"));
+    const observedAfterHeal = JSON.parse(fs.readFileSync(observedPath, "utf8"));
+    assert.equal(observedAfterHeal["gemini-4-xenon-high"], undefined);
+
+    // 19d: cross-model peak attribution blocked (500k on gemini-4-neon-high -> switch to gemini-4-xenon-high at 60k)
+    const crossConv = "19191919-1919-4191-8191-19191919191d";
+    const crossTx = path.join(tmpRoot, "cross_model.jsonl");
+    writeTranscript(crossTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Peak on Neon" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", input_tokens: 350000, cache_read_tokens: 149000, output_tokens: 1000 },
+    ]);
+    const neonCrit = getInjected(
+      runGuard({
+        stdinObj: { conversationId: crossConv, transcriptPath: crossTx, modelName: "gemini-4-neon-high", invocationNum: 1 },
+        pluginDataDir: guardPluginData,
+      })
+    );
+    assert.match(neonCrit.systemMessage, /LEVEL=CRITICAL/);
+
+    writeTranscript(crossTx, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Switch to Xenon at 60k" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", model: "gemini-4-xenon-high", input_tokens: 40000, cache_read_tokens: 19500, output_tokens: 500 },
+    ]);
+    assert.deepEqual(
+      runGuard({
+        stdinObj: { conversationId: crossConv, transcriptPath: crossTx, modelName: "gemini-4-xenon-high", invocationNum: 2 },
+        pluginDataDir: guardPluginData,
+      }),
+      {}
+    );
+    const observedAfterCross = JSON.parse(fs.readFileSync(observedPath, "utf8"));
+    assert.equal(observedAfterCross["gemini-4-xenon-high"], undefined);
+  });
+
+  console.log(`\nSummary: ${passed}/19 tests passed.`);
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

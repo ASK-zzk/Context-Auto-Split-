@@ -32,9 +32,15 @@ const DEFAULT_CONFIG = {
   autoCalibrateFromCompaction: true,
   modelWindows: {
     "gemini-4-neon": 512000,
+    "gemini-neon": 512000,
+    "gemini-4-helium": 512000,
+    "gemini-helium": 512000,
     "gemini-4-hydrogen": 512000,
+    "gemini-hydrogen": 512000,
     "gemini-4-carbon": 512000,
+    "gemini-carbon": 512000,
     "gemini-4-argon": 1048576,
+    "gemini-argon": 1048576,
     gemini: 1000000,
     "claude-opus-5-5": 1000000,
     "claude-sonnet-5-5": 1000000,
@@ -78,6 +84,9 @@ const DEFAULT_CONFIG = {
 };
 
 const GENERIC_MODEL_KEYS = new Set(["gemini", "claude", ""]);
+const MIN_CALIBRATION_FLOOR_TOKENS = 32000;
+const MIN_CALIBRATION_BASE_RATIO = 0.35;
+const CEILING_EXCEED_HEAL_RATIO = 1.15;
 
 function writeOut(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -438,25 +447,39 @@ function computeMedian(nums) {
   return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
-function resolveModelWindow(activeModel, config, observedWindows) {
+function resolveBaseModelWindow(activeModel, config) {
   if (!activeModel) {
-    return config.defaultWindowTokens;
+    return { baseWindow: config.defaultWindowTokens, matchedKey: "" };
   }
   const lower = activeModel.toLowerCase();
   const entries = Object.entries(config.modelWindows || {})
     .filter(([key, val]) => typeof key === "string" && key.trim() && typeof val === "number" && Number.isFinite(val) && val > 0)
     .sort((a, b) => b[0].trim().length - a[0].trim().length);
 
-  let windowTokens = config.defaultWindowTokens;
+  let baseWindow = config.defaultWindowTokens;
   let matchedKey = "";
   for (const [key, win] of entries) {
     const normKey = key.trim().toLowerCase();
     if (lower.includes(normKey)) {
-      windowTokens = win;
+      baseWindow = win;
       matchedKey = normKey;
       break;
     }
   }
+
+  return { baseWindow, matchedKey };
+}
+
+function getMinCalibrationTokens(baseWindow) {
+  return Math.max(MIN_CALIBRATION_FLOOR_TOKENS, Math.round(baseWindow * MIN_CALIBRATION_BASE_RATIO));
+}
+
+function resolveModelWindow(activeModel, config, observedWindows, currentTokens = 0) {
+  if (!activeModel) {
+    return config.defaultWindowTokens;
+  }
+  const lower = activeModel.toLowerCase();
+  const { baseWindow, matchedKey } = resolveBaseModelWindow(activeModel, config);
 
   if (
     config.autoCalibrateFromCompaction &&
@@ -466,15 +489,20 @@ function resolveModelWindow(activeModel, config, observedWindows) {
   ) {
     const entry = observedWindows[lower];
     const ceiling = entry && typeof entry === "object" ? Number(entry.ceiling) : Number(entry);
-    if (Number.isFinite(ceiling) && ceiling >= 32000) {
+    const minCalibrate = getMinCalibrationTokens(baseWindow);
+    const disprovenLow =
+      Number.isFinite(ceiling) &&
+      ceiling < baseWindow &&
+      currentTokens > Math.round(ceiling * CEILING_EXCEED_HEAL_RATIO);
+    if (Number.isFinite(ceiling) && ceiling >= minCalibrate && !disprovenLow) {
       return ceiling;
     }
   }
 
-  return windowTokens;
+  return baseWindow;
 }
 
-function resolveThresholds(activeModel, config, observedWindows) {
+function resolveThresholds(activeModel, config, observedWindows, currentTokens = 0) {
   if (config.thresholdMode === "tokens") {
     const activeWindow = config.windowTokens || config.defaultWindowTokens;
     return {
@@ -486,7 +514,7 @@ function resolveThresholds(activeModel, config, observedWindows) {
       reAlertDelta: config.reAlertDeltaTokens,
     };
   }
-  const activeWindow = resolveModelWindow(activeModel, config, observedWindows);
+  const activeWindow = resolveModelWindow(activeModel, config, observedWindows, currentTokens);
   const tp = config.thresholdPercents;
   return {
     activeWindow,
@@ -620,13 +648,37 @@ async function main() {
       peakTokens: 0,
       lastBurstUserStepIdx: -1,
       lastWindowTokens: 0,
+      lastModel: "",
       orchestratorReminded: false,
       updatedAt: 0,
     },
     loadJsonSafe(convStatePath, {})
   );
 
-  let effectiveThresholds = resolveThresholds(activeModel, config, observedWindows);
+  const modelBase = resolveBaseModelWindow(activeModel, config);
+  const modelKey = activeModel ? activeModel.toLowerCase() : "";
+
+  if (
+    config.autoCalibrateFromCompaction &&
+    modelKey &&
+    GENERIC_MODEL_KEYS.has(modelBase.matchedKey) &&
+    Object.prototype.hasOwnProperty.call(observedWindows, modelKey)
+  ) {
+    const entry = observedWindows[modelKey];
+    const ceiling = entry && typeof entry === "object" ? Number(entry.ceiling) : Number(entry);
+    const minCalibrate = getMinCalibrationTokens(modelBase.baseWindow);
+    const invalidFloor = !Number.isFinite(ceiling) || ceiling < minCalibrate;
+    const disprovenLow =
+      Number.isFinite(ceiling) &&
+      ceiling < modelBase.baseWindow &&
+      stats.currentTokens > Math.round(ceiling * CEILING_EXCEED_HEAL_RATIO);
+    if (invalidFloor || disprovenLow) {
+      delete observedWindows[modelKey];
+      saveJsonSafe(observedWindowsPath, observedWindows);
+    }
+  }
+
+  let effectiveThresholds = resolveThresholds(activeModel, config, observedWindows, stats.currentTokens);
   let activeWindow = effectiveThresholds.activeWindow;
 
   const childEntry = conversationId ? childrenMap[conversationId] : null;
@@ -647,6 +699,7 @@ async function main() {
       convState.lastAlertTokens = stats.currentTokens;
       convState.peakTokens = Math.max(Number(convState.peakTokens) || 0, stats.currentTokens);
       convState.lastWindowTokens = activeWindow;
+      if (activeModel) convState.lastModel = activeModel;
       convState.updatedAt = now;
       saveJsonSafe(convStatePath, convState);
 
@@ -659,6 +712,7 @@ async function main() {
     if (stats.currentTokens > (Number(convState.peakTokens) || 0)) {
       convState.peakTokens = stats.currentTokens;
       convState.lastWindowTokens = activeWindow;
+      if (activeModel) convState.lastModel = activeModel;
       convState.updatedAt = now;
       saveJsonSafe(convStatePath, convState);
     }
@@ -697,11 +751,19 @@ async function main() {
     convState.peakTokens = stats.currentTokens;
     convState.lastBurstUserStepIdx = -1;
 
-    if (prevPeak >= 32000 && activeModel) {
-      const modelKey = activeModel.toLowerCase();
+    const prevModel = typeof convState.lastModel === "string" ? convState.lastModel : "";
+    const sameModel = !prevModel || prevModel.toLowerCase() === modelKey;
+    const minCalibrate = getMinCalibrationTokens(modelBase.baseWindow);
+    if (
+      config.autoCalibrateFromCompaction &&
+      modelKey &&
+      GENERIC_MODEL_KEYS.has(modelBase.matchedKey) &&
+      prevPeak >= minCalibrate &&
+      sameModel
+    ) {
       const prevEntry = observedWindows[modelKey];
       const prevSamples = Array.isArray(prevEntry?.samples)
-        ? prevEntry.samples.filter((n) => typeof n === "number" && Number.isFinite(n) && n > 0)
+        ? prevEntry.samples.filter((n) => typeof n === "number" && Number.isFinite(n) && n >= minCalibrate)
         : [];
       const nextSamples = [...prevSamples, prevPeak].slice(-5);
       observedWindows[modelKey] = {
@@ -711,7 +773,7 @@ async function main() {
       };
       saveJsonSafe(observedWindowsPath, observedWindows);
 
-      effectiveThresholds = resolveThresholds(activeModel, config, observedWindows);
+      effectiveThresholds = resolveThresholds(activeModel, config, observedWindows, stats.currentTokens);
       activeWindow = effectiveThresholds.activeWindow;
     }
   } else {
@@ -726,6 +788,9 @@ async function main() {
     convState.lastBurstUserStepIdx = -1;
   }
   convState.lastWindowTokens = activeWindow;
+  if (activeModel) {
+    convState.lastModel = activeModel;
+  }
 
   const pct = Math.round((stats.currentTokens / activeWindow) * 100);
   const statsText = `${fmtTokens(stats.currentTokens)} / ${fmtTokens(activeWindow)} (${pct}%${activeModel ? `, model=${activeModel}` : ""})`;
